@@ -1,0 +1,132 @@
+name: Build & Screenshot Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies (fresh clone)
+        run: npm install --no-audit --no-fund
+
+      - name: Check TypeScript types
+        run: npx tsc --noEmit
+
+      - name: Build Android JS bundle
+        run: npx expo export --platform android --output-dir dist-android
+
+      - name: Build Web bundle
+        run: npx expo export --platform web --output-dir dist-web
+
+      - name: Capture Portrait & Landscape screenshots
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_GC: '1'
+        run: |
+          npm install --no-save --no-audit --no-fund playwright
+          npx playwright install chromium
+          npx playwright install-deps chromium
+          node - <<'EOF'
+          const http = require('http');
+          const fs = require('fs');
+          const path = require('path');
+          const { chromium } = require('playwright');
+
+          const distDir = path.resolve('dist-web');
+          const outDir = path.resolve('screenshots');
+          fs.mkdirSync(outDir, { recursive: true });
+
+          const mime = {
+            '.html': 'text/html; charset=utf-8',
+            '.js': 'application/javascript; charset=utf-8',
+            '.css': 'text/css; charset=utf-8',
+            '.json': 'application/json; charset=utf-8',
+            '.png': 'image/png',
+            '.jpg': 'image/jpeg',
+            '.svg': 'image/svg+xml',
+            '.ttf': 'font/ttf',
+            '.woff': 'font/woff',
+            '.woff2': 'font/woff2',
+            '.ico': 'image/x-icon',
+          };
+
+          const server = http.createServer((req, res) => {
+            const urlPath = (req.url || '/').split('?')[0];
+            let filePath = path.join(distDir, urlPath === '/' ? 'index.html' : urlPath);
+            if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+              filePath = path.join(distDir, 'index.html');
+            }
+            const ext = path.extname(filePath).toLowerCase();
+            res.writeHead(200, { 'Content-Type': mime[ext] || 'application/octet-stream' });
+            fs.createReadStream(filePath).pipe(res);
+          });
+
+          (async () => {
+            await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+            const { port } = server.address();
+            const baseUrl = `http://127.0.0.1:${port}/`;
+
+            const browser = await chromium.launch();
+            const errors = [];
+
+            async function capture(name, width, height, fullPage = false) {
+              const context = await browser.newContext({
+                viewport: { width, height },
+                deviceScaleFactor: 2,
+                hasTouch: true,
+                isMobile: true,
+              });
+              const page = await context.newPage();
+              page.on('pageerror', (e) => errors.push(`[${name}] pageerror: ${e.message}`));
+              page.on('console', (msg) => {
+                if (msg.type() === 'error') {
+                  errors.push(`[${name}] console.error: ${msg.text()}`);
+                }
+              });
+
+              await page.goto(baseUrl, { waitUntil: 'networkidle', timeout: 60000 });
+              await page.evaluate(() => document.fonts ? document.fonts.ready : Promise.resolve());
+              await page.waitForTimeout(800);
+              await page.screenshot({ path: path.join(outDir, name), fullPage });
+              await context.close();
+            }
+
+            await capture('portrait.png', 390, 844, true);
+            await capture('landscape.png', 844, 390, true);
+
+            await browser.close();
+            server.close();
+
+            if (errors.length > 0) {
+              console.error('Browser errors detected:\n' + errors.join('\n'));
+              process.exitCode = 1;
+            } else {
+              console.log('Captured screenshots cleanly with zero console/page errors.');
+            }
+          })().catch((err) => {
+            console.error(err);
+            server.close();
+            process.exit(1);
+          });
+          EOF
+
+      - name: Upload screenshots artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-screenshots
+          path: screenshots/
+          retention-days: 14
